@@ -1,0 +1,5 @@
+torch
+coremltools==9.0
+numpy
+soundfile
+transformers[torch,audio] @ git+https://github.com/huggingface/transformers

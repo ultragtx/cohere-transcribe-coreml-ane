@@ -1,0 +1,93 @@
+# cohere-transcribe-coreml-ane
+
+Core ML exports of [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (Nano and 2B) that run on the Apple Neural Engine. They are shaped for realtime captions: the open sentence is re-recognised once a second, and each refresh checks the previous one's text instead of decoding it again.
+
+**Status: work in progress.** Everything below was measured on one M1 Max with macOS 27. Neural Engine limits differ between chips, and no other machine has been tested yet. Accuracy results on public datasets are still being collected.
+
+## What is different from other conversions
+
+- **The 2B encoder runs on the Neural Engine.** Earlier community conversions of the 2B model run its encoder on the CPU or GPU, because a single program that large does not fit. Here it is exported in six parts of 8 layers each, called one after another. Each part is about 320 MB at int8 and fits.
+- **Short windows.** The encoder takes 4, 8 or 12 s of audio instead of 35 s. A live sentence is cut at 10 s, so a refresh pays for the audio it has, not for a full window.
+- **Cross-attention K/V come out of the encoder.** They are projected once per refresh, not at every decoder step.
+- **A 16-token decoder.** It feeds the prompt and verifies the previous refresh's tokens 16 at a time, keeping them while the greedy prediction agrees. A 1-token decoder then continues from the first disagreement. The output equals plain greedy decoding.
+- **External KV cache.** Each decoder call returns its positions' new K/V, and the host writes them into a 128-slot cache.
+
+## fp16 on the Neural Engine
+
+The Neural Engine computes in fp16. Five changes keep the export exact in maths and within fp16 range:
+
+| Problem | Fix |
+|---|---|
+| RMSNorm's sum of squares overflows fp16. The 2B encoder's residual reaches about 6.6e3, whose square is far above 65504. | Divide each row by its max magnitude before squaring. `x / rms(x)` is unchanged. |
+| `pow(x, 2)` in fp16 is wrong on some Neural Engines (FluidAudio #1242). | Use `x * x`. |
+| RoPE angles traced in fp16 lose about n/2048 rad of resolution (Earshot keeps its rotary subgraph in fp32 for the same reason). | cos/sin tables are computed in fp32 and stored as constants. The decoder looks them up by position. |
+| In the 2B encoder, one frame overflowed to `inf` under int8 weights. | The encoder's residual stream is scaled by 1/8, applied to the subsampler output, FFN `up_proj`, attention `o_proj` and conv `pointwise_conv2`. Every branch reads the stream through a scale-free RMSNorm, so the output is unchanged; with a power of two it is bit-identical in fp32. |
+| `repeat_interleave` (GQA) and runtime-size reshapes do not convert. | KV heads are tiled with `cat`, and the `q_proj` rows and `o_proj` columns are permuted to match. All reshapes are static `unflatten`/`flatten`. |
+
+## Neural Engine limits (M1 Max, measured)
+
+One package loaded at a time. For an encoder-sized package, `CPU+ANE` no faster than `CPU only` means it fell back off the Neural Engine. Core ML does this silently, and the compute plan may still report the Neural Engine. Small decoders can run about as fast on the CPU as on the Neural Engine, so for them the timing does not tell.
+
+| Package | Size | CPU+ANE | CPU only | On the Neural Engine |
+|---|---|---|---|---|
+| Nano encoder, 12 s, fp16 | 701 MB | 26 ms | | yes |
+| 2B encoder, 1 of 6 parts, int8 | 314 MB | 18.7 ms | 51 ms | yes |
+| 2B encoder, 1 of 3 parts, int8 | 628 MB | 45.9 ms | 108 ms | yes |
+| 2B encoder, 1 of 3 parts, fp16 | 1.2 GB | 115 ms | 117 ms | no |
+| 2B encoder, whole, int8 | 1.9 GB | 399 ms | 352 ms | no |
+| 2B encoder, whole, 4-bit palette (grouped, 16) | 956 MB | 116 ms | 308 ms | yes |
+| 2B encoder, 1 of 6 parts, int4 per block of 32 | 177 MB | 118 ms | 57 ms | no (slower than CPU) |
+
+- **A single program** fits up to roughly 1 GB of compressed weights.
+- **Across loaded programs**, six int8 parts (1.9 GB) stay resident. Six fp16 parts (3.7 GB) do not, and some of them fall back.
+- **Block-wise int4**, which is MatMulNBits-style and is what Earshot's ONNX export uses, does not run natively on this Neural Engine. **Palettization** (a k-means lookup table, per grouped channel) does.
+- **The encoder is compute-bound.** Each weight is used for 150 frames, so 4-bit is not faster than int8; it only halves memory. **The decoder is bandwidth-bound.** int8 cut a 16-token call from 11.4 to 5.8 ms on Nano.
+
+## Speed (M1 Max, int8 weights)
+
+| | Encoder (12 s window) | 16-token decoder call | 1-token decoder call |
+|---|---|---|---|
+| Nano | 26–28 ms | about 6 ms | about 5 ms |
+| 2B (6 parts) | about 118 ms | 11–15 ms | 8–10 ms |
+
+**Power.** Realtime Nano captions on an AISHELL-4 meeting, refreshed once a second and paced to real time, used 0.06 W on the Neural Engine. The GPU stayed at its idle level. 2B power has not been measured yet.
+
+## Usage
+
+```sh
+uv venv -p 3.12 && uv pip install -r requirements.txt
+hf download CohereLabs/cohere-transcribe-2.0-nano --local-dir models/nano
+
+# Check the wrappers against transformers' greedy decode on a 10 s clip, then export (fp16):
+python cohere_coreml.py --model-dir models/nano --wav clip.wav --lang en --export --out build_nano
+# -> encoder_1200.mlpackage, decoder_q16_c128_f150.mlpackage, decoder_q1_c128_f150.mlpackage
+
+# 2B: encoder in six parts (residual scaled by 1/8), decoders as above.
+python split_encoder.py --model-dir models/2b --wav clip.wav --parts 6 --out build_2b_enc
+python cohere_coreml.py --model-dir models/2b --wav clip.wav --export --out build_2b
+
+# Weights: int8 per channel (recommended), or 4/6-bit palettes, or int4 per block (export with CT_TARGET=macOS15).
+python quantize.py build_2b_enc build_2b_enc_q8 q8c
+
+# Does it run on the Neural Engine?
+python check_ane.py build_2b_enc_q8/*.mlpackage
+```
+
+`cohere_coreml.py` also exports 4 s and 8 s encoders with `--frames 400` and `--frames 800`. A shorter encoder's K/V is padded to 150 frames on the host, and the cross mask hides the padding.
+
+## Interfaces
+
+- **`encoder_<T>`** (or the last part)
+  - in: `input_features` [1, T, 128] fp32 (time-major log-mel from the model's feature extractor), `feature_length` [1] int32
+  - out: `cross_k_i`, `cross_v_i` [1, 8, T/8, 128] fp16 per decoder layer
+- **Middle encoder parts**
+  - in: `hidden` and `feature_length`
+  - out: `hidden_out`
+- **`decoder_q<Q>_c128_f150`**
+  - in: `input_ids` and `position_ids` [1, Q] int32; `self_mask` [1, 1, Q, 128+Q] (additive: cache slots, then the Q new positions causally); `cross_mask` [1, 1, 1, 150]; the cross K/V; `k_cache_i`, `v_cache_i` [1, 4, 128, 128]
+  - out: `token` [1, Q] int32 (greedy); `new_k_i`, `new_v_i` [1, 4, Q, 128]
+- **Prompt:** `▁ <|startofcontext|> <|startoftranscript|> <|pnc|> <|verbatim|> <|lang|>`
+
+## License
+
+Code: Apache-2.0. The model weights are [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) by Cohere Labs, released under Apache-2.0. This project is not affiliated with Cohere.
