@@ -17,7 +17,6 @@ pal = {
     'p6g16': cto.OpPalettizerConfig(mode='kmeans', nbits=6, granularity='per_grouped_channel', group_size=16),
     'p4t': cto.OpPalettizerConfig(mode='kmeans', nbits=4, granularity='per_tensor'),
 }
-os.makedirs(dst, exist_ok=True)
 for p in sorted(glob.glob(f'{src}/*.mlpackage')):
     if flt not in os.path.basename(p):
         continue
@@ -26,5 +25,6 @@ for p in sorted(glob.glob(f'{src}/*.mlpackage')):
         q = cto.palettize_weights(m, config=cto.OptimizationConfig(global_config=pal[mode]))
     else:
         q = cto.linear_quantize_weights(m, config=cto.OptimizationConfig(global_config=cfgs[mode]))
+    os.makedirs(dst, exist_ok=True)
     q.save(f'{dst}/{os.path.basename(p)}')
     print(mode, os.path.basename(p), flush=True)

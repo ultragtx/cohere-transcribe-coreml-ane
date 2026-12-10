@@ -2,4 +2,5 @@ torch
 coremltools==9.0
 numpy
 soundfile
+scikit-learn
 transformers[torch,audio] @ git+https://github.com/huggingface/transformers
