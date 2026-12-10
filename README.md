@@ -2,7 +2,9 @@
 
 Core ML exports of [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (Nano and 2B) that run on the Apple Neural Engine. They are shaped for realtime captions: the open sentence is re-recognised once a second, and each refresh checks the previous one's text instead of decoding it again.
 
-**Status: work in progress.** Everything below was measured on one M1 Max with macOS 27. Neural Engine limits differ between chips, and no other machine has been tested yet. Accuracy results on public datasets are still being collected.
+**Exported packages** (Nano and 2B, int8): [huggingface.co/ultragtx/cohere-transcribe-coreml-ane](https://huggingface.co/ultragtx/cohere-transcribe-coreml-ane)
+
+**Status: work in progress.** Everything below was measured on one M1 Max with macOS 27. Neural Engine limits differ between chips, and no other machine has been tested yet ([#1](https://github.com/ultragtx/cohere-transcribe-coreml-ane/issues/1)). Accuracy results on public datasets are still being collected.
 
 ## What is different from other conversions
 
@@ -71,6 +73,10 @@ python quantize.py build_2b_enc build_2b_enc_q8 q8c
 
 # Does it run on the Neural Engine?
 python check_ane.py build_2b_enc_q8/*.mlpackage
+python check_ane.py --chain build_2b_enc_q8/encoder_1200_p{0..5}of6.mlpackage   # all six parts loaded at once
+
+# Measure this Mac's Neural Engine limits in one go; writes bench/results-<chip>.md:
+zsh bench/ane_limits.sh
 ```
 
 `cohere_coreml.py` also exports 4 s and 8 s encoders with `--frames 400` and `--frames 800`. A shorter encoder's K/V is padded to 150 frames on the host, and the cross mask hides the padding.

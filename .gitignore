@@ -1,4 +1,4 @@
-.venv/
+.venv
 __pycache__/
 build*/
 *.mlpackage
@@ -6,3 +6,5 @@ build*/
 models/
 *.wav
 *.flac
+data/
+*.log
