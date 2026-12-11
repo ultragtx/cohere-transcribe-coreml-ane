@@ -4,7 +4,11 @@ Core ML exports of [Cohere Transcribe 2](https://huggingface.co/CohereLabs/coher
 
 **Exported packages** (Nano and 2B, int8): [huggingface.co/ultragtx/cohere-transcribe-coreml-ane](https://huggingface.co/ultragtx/cohere-transcribe-coreml-ane)
 
-**Status: work in progress.** Everything below was measured on one M1 Max with macOS 27. Neural Engine limits differ between chips, and no other machine has been tested yet ([#1](https://github.com/ultragtx/cohere-transcribe-coreml-ane/issues/1)). Accuracy results on public datasets are still being collected.
+It also has an export of [Qwen3-ASR](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) (0.6B and 1.7B) for the Neural Engine (`qwen/`), and a Swift runtime (`runtime/`) that serves either model's live captions to a host app.
+
+**Status: work in progress.** Everything below was measured on an M1 Max with macOS 27, unless it says otherwise. Neural Engine limits differ between chips: see [bench/results-Apple-M4-Pro.md](bench/results-Apple-M4-Pro.md) for an M4 Pro ([#1](https://github.com/ultragtx/cohere-transcribe-coreml-ane/issues/1)).
+
+**Accuracy** on FLEURS and AISHELL-4, offline and live, against transformers and MLX: [bench/accuracy.md](bench/accuracy.md). Up to 10 s, the int8 exports match fp32 transformers.
 
 ## What is different from other conversions
 
@@ -81,6 +85,57 @@ zsh bench/ane_limits.sh
 
 `cohere_coreml.py` also exports 4 s and 8 s encoders with `--frames 400` and `--frames 800`. A shorter encoder's K/V is padded to 150 frames on the host, and the cross mask hides the padding.
 
+## Qwen3-ASR
+
+`qwen/qwen_ane.py` holds the wrappers, with the same fp16 fixes as above, plus two more:
+
+- **The 1.7B model has a super weight.** The input of layer 2's `down_proj` reaches about 1.5e4, and the projection overflows fp16. It is computed as `down_proj(x / 32) * 32`.
+- **GQA without tiling.** The two query heads that share a KV head are stacked along the sequence, so the cache keeps 8 heads.
+
+The pieces:
+
+- **Encoder.** It takes one 8 s window (the model's own attention window) and returns 104 audio embeddings.
+- **Decoder.** It is the Qwen3 language model with a 320-slot external KV cache and the greedy argmax inside. The 0.6B model has a 64-token decoder and a 1-token decoder. The 1.7B model's 64-token decoder is split into three parts (layers 0–10, 10–20 and 20–28), and it decodes single tokens too.
+- **Host files.** The token embeddings (`embed.f16`), the mel filters and the vocabulary are kept on the host.
+
+```sh
+# The released checkpoint, converted to transformers' Qwen3ASRForConditionalGeneration:
+python -m transformers.models.qwen3_asr.convert_qwen3_asr_to_hf --model_id Qwen/Qwen3-ASR-1.7B --dst_dir models/qwen17
+python qwen/check_torch.py models/qwen17 eval/data zh_000 en_000      # wrappers vs transformers
+python qwen/export.py models/qwen17 build_qwen17 320 64 0-10,10-20,20-28
+python qwen/extras.py models/qwen17 build_qwen17                     # mel_filters.f32, vocab_bytes.json
+python quantize.py build_qwen17 build_qwen17_q8 q8c                   # then copy the host files over
+python qwen/check_coreml.py models/qwen17 build_qwen17_q8 eval/data zh_000 en_000
+```
+
+For the 0.6B model, leave out the parts: `export.py models/qwen06 build_qwen06 320 64`.
+
+## Runtime
+
+`runtime/` is a Swift command-line program, `cohere-ane`, for macOS 14 or later. It loads either model from a folder of compiled packages (`xcrun coremlcompiler compile <x>.mlpackage <folder>`) and picks Qwen3-ASR when the folder has `embed.f16`.
+
+```sh
+swift build -c release --package-path runtime
+runtime/.build/release/cohere-ane serve models/ane/2b-int8                       # live captions over stdin/stdout
+runtime/.build/release/cohere-ane file models/ane/qwen17-int8 eval/data/short.jsonl   # offline
+```
+
+- **Protocol.** The header of `main.swift` describes it.
+- **Live text.** The open sentence is recognised again once a second of audio, and each refresh verifies the previous one's tokens. A sentence is committed at a 0.5 s pause, or cut at 10 s. Each commit comes out as a `piece` event with its start and end, so the host does not have to find sentence boundaries itself.
+- **Silence.** A speech gate follows the noise floor, so quiet system audio is still heard.
+
+## Evaluation
+
+```sh
+python eval/prep.py                                   # FLEURS + AISHELL-4 -> eval/data/*.jsonl
+python eval/torch_ref.py models/2b eval/data/short.jsonl out/short_torch_2b.jsonl
+python eval/qwen_ref.py models/qwen17 eval/data/short.jsonl out/short_qwen17_torch.jsonl
+runtime/.build/release/cohere-ane file models/ane/2b-int8 eval/data/short.jsonl > out/short_ane_2b.jsonl
+python eval/score.py eval/data/short.jsonl torch=out/short_torch_2b.jsonl ane=out/short_ane_2b.jsonl
+```
+
+`score.py` needs `cn2an`, `zhconv` and `whisper-normalizer`.
+
 ## Interfaces
 
 - **`encoder_<T>`** (or the last part)
@@ -96,4 +151,4 @@ zsh bench/ane_limits.sh
 
 ## License
 
-Code: Apache-2.0. The model weights are [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) by Cohere Labs, released under Apache-2.0. This project is not affiliated with Cohere.
+Code: Apache-2.0. The model weights are [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) by Cohere Labs and [Qwen3-ASR](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) by the Qwen team, both released under Apache-2.0. This project is not affiliated with Cohere or Qwen.
