@@ -8,3 +8,5 @@ models/
 *.flac
 data/
 *.log
+.build/
+.swiftpm/
